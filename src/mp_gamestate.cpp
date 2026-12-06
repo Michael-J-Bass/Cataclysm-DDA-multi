@@ -219,6 +219,63 @@ int pulp_activity_actor::mp_reacquire_corpses( const tripoint_abs_ms &pos )
     return n;
 }
 
+// What identifies a corpse across a pile re-send: the replace rebuilds every item
+// from JSON (new uids, and the host's rot/temperature differs from ours), so go by
+// item type + monster type.  Two identical corpses on one tile are told apart by
+// order, which add_item keeps.
+static std::string mp_butcher_corpse_key( const item &it )
+{
+    const mtype *mt = it.get_mtype();
+    return it.typeId().str() + "|" + ( mt != nullptr ? mt->id.str() : std::string() );
+}
+
+// Before the replace: which entries of `bd` hold a corpse lying on `pos`.
+std::vector<std::pair<size_t, std::string>> butchery_activity_actor::mp_corpse_keys(
+            const tripoint_abs_ms &pos ) const
+{
+    std::vector<std::pair<size_t, std::string>> keys;
+    for( size_t i = 0; i < bd.size(); ++i ) {
+        const item_location &loc = bd[i].corpse;
+        if( !loc || loc.where() != item_location::type::map || loc.pos_abs() != pos ) {
+            continue;
+        }
+        keys.emplace_back( i, mp_butcher_corpse_key( *loc ) );
+    }
+    return keys;
+}
+
+// After the replace: point each entry named in `keys` at the matching corpse in the
+// new pile (each new corpse used once).  An entry with no match stays null, so
+// do_turn still says "There's no corpse to butcher!" when the corpse really went
+// (revived, or the partner took it).  Returns how many entries were re-pointed.
+int butchery_activity_actor::mp_reacquire_corpses( const tripoint_abs_ms &pos,
+        const std::vector<std::pair<size_t, std::string>> &keys )
+{
+    map &here = get_map();
+    if( keys.empty() || !here.inbounds( pos ) ) {
+        return 0;
+    }
+    const tripoint_bub_ms bub = here.get_bub( pos );
+    std::vector<item *> taken;
+    int n = 0;
+    for( const std::pair<size_t, std::string> &k : keys ) {
+        if( k.first >= bd.size() ) {
+            continue;
+        }
+        for( item &it : here.i_at( bub ) ) {
+            if( !it.is_corpse() || mp_butcher_corpse_key( it ) != k.second ||
+                std::find( taken.begin(), taken.end(), &it ) != taken.end() ) {
+                continue;
+            }
+            bd[k.first].corpse = item_location( map_cursor( bub ), &it );
+            taken.push_back( &it );
+            ++n;
+            break;
+        }
+    }
+    return n;
+}
+
 namespace cata_mp {
 
 // Rotate the live log at this size (2026-11-16, LOG AUDIT 2026-10-27 item 1).  The
@@ -1250,6 +1307,52 @@ static int mp_avatar_pulp_reacquire( const tripoint_abs_ms &abs )
     }
     pulp_activity_actor *actor = dynamic_cast<pulp_activity_actor *>( u.activity.actor.get() );
     return actor == nullptr ? -1 : actor->mp_reacquire_corpses( abs );
+}
+
+// Butchering (every butcher type: field dress, skin, quarter, dissect, bleed, full)
+// has the same null-reference end on the client: the host's corpse rots and cools,
+// its serialized form changes about every 10 game minutes (item_degrade.cpp
+// smallest_interval), build_tile_changes re-sends the tile, the replace nulls
+// butchery_data::corpse, and do_turn ends with "There's no corpse to butcher!".
+// Unlike pulping, which re-collects every revivable corpse, butchering holds
+// particular corpses, so name them before the replace and match them after.
+struct mp_butcher_snapshot {
+    std::vector<std::pair<size_t, std::string>> keys;
+};
+
+static butchery_activity_actor *mp_avatar_butchery_actor()
+{
+    avatar &u = get_avatar();
+    if( !u.activity ) {
+        return nullptr;
+    }
+    return dynamic_cast<butchery_activity_actor *>( u.activity.actor.get() );
+}
+
+static mp_butcher_snapshot mp_avatar_butcher_before_replace( const tripoint_abs_ms &abs )
+{
+    const butchery_activity_actor *actor = mp_avatar_butchery_actor();
+    return actor == nullptr ? mp_butcher_snapshot{} : mp_butcher_snapshot{ actor->mp_corpse_keys( abs ) };
+}
+
+static void mp_avatar_butcher_after_replace( const char *tag, const tripoint_abs_ms &abs,
+        const mp_butcher_snapshot &snap )
+{
+    if( snap.keys.empty() ) {
+        return;
+    }
+    butchery_activity_actor *actor = mp_avatar_butchery_actor();
+    if( actor == nullptr ) {
+        return;
+    }
+    const int n = actor->mp_reacquire_corpses( abs, snap.keys );
+    // One line per re-send while butchering, so sampled: on a change of the
+    // result, else every 10 s per tile.
+    const std::string where = std::to_string( abs.x() ) + "," + std::to_string( abs.y() ) + "," +
+                              std::to_string( abs.z() );
+    const std::string result = std::to_string( n ) + "/" + std::to_string( snap.keys.size() );
+    mp_log_sampled( std::string( tag ) + "@" + where, result, 10,
+                    "[cdda-mp] " + std::string( tag ) + " @ " + where + " reacquired=" + result );
 }
 
 // One line per replace while both players pulp the same pile, so sampled: on a
@@ -8134,10 +8237,12 @@ static void handle_remote_action( const std::string &/*name*/, const std::string
                         }
                         auto do_replace = [bub, abs, items = std::move( new_items )]() mutable {
                             map &m2 = get_map();
+                            const mp_butcher_snapshot butcher = mp_avatar_butcher_before_replace( abs );
                             m2.i_clear( bub );
                             for( item &it : items ) {
                                 m2.add_item( bub, std::move( it ) );
                             }
+                            mp_avatar_butcher_after_replace( "HOST-BUTCHER-REACQUIRE", abs, butcher );
                             // The host pulping the same pile: same null-reference end
                             // as the client's (measured 2026-11-18 same-machine: the
                             // host's ACT_PULP closed in the same ms as HOST-PULP-APPLY,
@@ -19910,11 +20015,13 @@ static void apply_tile_changes( JsonObject &jo )
             }
             auto do_replace = [bub, abs, items = std::move( new_items )]() mutable {
                 map &m2 = get_map();
+                const mp_butcher_snapshot butcher = mp_avatar_butcher_before_replace( abs );
                 m2.i_clear( bub );
                 for( item &it : items ) {
                     m2.add_item( bub, std::move( it ) );
                 }
                 mp_client_pulp_reacquire_after_replace( abs );
+                mp_avatar_butcher_after_replace( "CLI-BUTCHER-REACQUIRE", abs, butcher );
             };
             if( mp_ui_holds_item_refs() ) {
                 mp_defer_item_apply( std::move( do_replace ) );
